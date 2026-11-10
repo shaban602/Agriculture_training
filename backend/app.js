@@ -3,8 +3,10 @@ const express = require("express");
 const cors = require("cors");
 const { rateLimit } = require("express-rate-limit");
 const pool = require("./config/db");
+const sendSMS = require("./server/sendSMS");
 const {
   createSessionToken,
+  hashPassword,
   parseSessionToken,
   requireAuth,
   requireRole,
@@ -30,6 +32,13 @@ const loginLimiter = rateLimit({
   standardHeaders: "draft-8",
   legacyHeaders: false,
   message: { message: "Too many sign-in attempts. Try again later." },
+});
+const noticeSendLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 5,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  message: { message: "Too many meeting notices sent. Try again later." },
 });
 
 app.use(cors({
@@ -79,9 +88,16 @@ app.get("/api/health", (req, res) => {
 app.post("/api/auth/login", loginLimiter, async (req, res) => {
   const username = typeof req.body.username === "string" ? req.body.username.trim() : "";
   const password = typeof req.body.password === "string" ? req.body.password : "";
+  const expectedRole = req.body.expectedRole;
 
   if (!username || !password || username.length > 80 || password.length > 1024) {
     return res.status(400).json({ message: "Enter a valid username and password." });
+  }
+  if (
+    expectedRole !== undefined &&
+    !["admin", "trainer", "partner"].includes(expectedRole)
+  ) {
+    return res.status(400).json({ message: "Choose a valid account type." });
   }
 
   try {
@@ -93,6 +109,11 @@ app.post("/api/auth/login", loginLimiter, async (req, res) => {
 
     if (!user || !(await verifyPassword(password, user.password_hash))) {
       return res.status(401).json({ message: "Invalid username or password." });
+    }
+    if (expectedRole && user.role !== expectedRole) {
+      return res.status(403).json({
+        message: `This account is registered as ${user.role}. Choose the matching workspace.`,
+      });
     }
 
     res.setHeader("Set-Cookie", sessionCookie(createSessionToken(user)));
@@ -117,6 +138,349 @@ app.get("/api/auth/me", requireAuth, (req, res) => {
     user: { id: req.user.id, username: req.user.username, role: req.user.role },
   });
 });
+
+app.get(
+  ["/api/user-accounts", "/api/trainer-accounts"],
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+  try {
+    const [accounts] = await pool.execute(
+      "SELECT user_id, username, role, is_active, created_at FROM `Users` WHERE role IN ('trainer', 'partner') ORDER BY created_at DESC"
+    );
+    res.setHeader("Cache-Control", "no-store");
+    res.json(accounts);
+  } catch (error) {
+    console.error("Fetch user accounts error:", error.message);
+    res.status(500).json({ message: "Failed to fetch user accounts." });
+  }
+  }
+);
+
+app.post(
+  ["/api/user-accounts", "/api/trainer-accounts"],
+  requireAuth,
+  requireRole("admin"),
+  async (req, res) => {
+  const body = req.body && typeof req.body === "object" ? req.body : {};
+  const username = typeof body.username === "string" ? body.username.trim() : "";
+  const password = typeof body.password === "string" ? body.password : "";
+  const role = body.role === undefined ? "trainer" : body.role;
+
+  if (!/^[a-zA-Z0-9._-]{3,80}$/.test(username)) {
+    return res.status(400).json({
+      message: "Username must be 3-80 characters and use letters, numbers, dots, underscores, or hyphens.",
+    });
+  }
+  if (!["trainer", "partner"].includes(role)) {
+    return res.status(400).json({ message: "Account role must be trainer or partner." });
+  }
+  if (password.length < 12 || password.length > 1024) {
+    return res.status(400).json({ message: "Password must be 12-1024 characters." });
+  }
+
+  try {
+    const passwordHash = await hashPassword(password);
+    const [result] = await pool.execute(
+      "INSERT INTO `Users` (username, password_hash, role) VALUES (?, ?, ?)",
+      [username, passwordHash, role]
+    );
+    const roleLabel = role === "partner" ? "Agrovet partner" : "Trainer";
+    res.status(201).json({
+      message: `${roleLabel} account created successfully.`,
+      account: { id: result.insertId, username, role },
+    });
+  } catch (error) {
+    if (error.code === "ER_DUP_ENTRY") {
+      return res.status(409).json({ message: "That username already exists." });
+    }
+
+    console.error("Create user account error:", error.message);
+    res.status(500).json({ message: "Unable to create the account." });
+  }
+  }
+);
+
+app.get(
+  "/api/meeting-notices",
+  requireAuth,
+  requireRole("admin", "trainer"),
+  async (req, res) => {
+    try {
+      const [notices] = await pool.execute(
+        `SELECT n.notice_id, n.event_id, n.message, n.status, n.created_at, n.sent_at,
+          e.event_name, e.event_date, e.event_location, u.username AS created_by,
+          COUNT(r.farmers_id) AS recipient_count,
+          SUM(CASE WHEN r.delivery_status = 'sent' THEN 1 ELSE 0 END) AS sent_count,
+          SUM(CASE WHEN r.delivery_status = 'failed' THEN 1 ELSE 0 END) AS failed_count
+        FROM \`Meeting_Notices\` n
+        JOIN \`Events\` e ON e.event_id = n.event_id
+        JOIN \`Users\` u ON u.user_id = n.created_by
+        LEFT JOIN \`Meeting_Notice_Recipients\` r ON r.notice_id = n.notice_id
+        GROUP BY n.notice_id, n.event_id, n.message, n.status, n.created_at,
+          n.sent_at, e.event_name, e.event_date, e.event_location, u.username
+        ORDER BY n.created_at DESC, n.notice_id DESC`
+      );
+      res.setHeader("Cache-Control", "no-store");
+      const smsConfiguration = sendSMS.configuration();
+      res.json({
+        smsConfigured: smsConfiguration.configured,
+        smsSetupMessage: smsConfiguration.message,
+        notices,
+      });
+    } catch (error) {
+      console.error("Fetch meeting notices error:", error.message);
+      if (error.code === "ER_NO_SUCH_TABLE") {
+        return res.status(503).json({
+          message: "Meeting notices are not set up yet. Apply the 20261105_add_meeting_notices.sql migration.",
+        });
+      }
+      res.status(500).json({ message: "Failed to fetch meeting notices." });
+    }
+  }
+);
+
+app.post(
+  "/api/meeting-notices",
+  requireAuth,
+  requireRole("admin", "trainer"),
+  async (req, res) => {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const eventId = Number(body.event_id);
+    const farmerIds = Array.isArray(body.farmer_ids) ? [...new Set(body.farmer_ids)] : [];
+    const message = typeof body.message === "string" ? body.message.trim() : "";
+
+    if (!Number.isInteger(eventId) || eventId <= 0) {
+      return res.status(400).json({ message: "Select a valid training event." });
+    }
+    if (
+      farmerIds.length === 0 ||
+      farmerIds.length > 50 ||
+      farmerIds.some((id) => !Number.isInteger(Number(id)) || Number(id) <= 0)
+    ) {
+      return res.status(400).json({ message: "Select between 1 and 50 valid farmers." });
+    }
+    if (!message || message.length > 500) {
+      return res.status(400).json({ message: "The notice message must be 1-500 characters." });
+    }
+
+    let connection;
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+
+      const [events] = await connection.execute(
+        "SELECT event_id FROM `Events` WHERE event_id = ? LIMIT 1",
+        [eventId]
+      );
+      if (events.length === 0) {
+        await connection.rollback();
+        return res.status(404).json({ message: "The selected training event was not found." });
+      }
+
+      const placeholders = farmerIds.map(() => "?").join(", ");
+      const [farmers] = await connection.query(
+        `SELECT farmers_id FROM \`Farmers\` WHERE farmers_id IN (${placeholders})`,
+        farmerIds.map(Number)
+      );
+      if (farmers.length !== farmerIds.length) {
+        await connection.rollback();
+        return res.status(400).json({ message: "One or more selected farmers were not found." });
+      }
+
+      const [noticeResult] = await connection.execute(
+        "INSERT INTO `Meeting_Notices` (event_id, created_by, message) VALUES (?, ?, ?)",
+        [eventId, req.user.id, message]
+      );
+      const recipients = farmers.map((farmer) => [noticeResult.insertId, farmer.farmers_id]);
+      await connection.query(
+        "INSERT INTO `Meeting_Notice_Recipients` (notice_id, farmers_id) VALUES ?",
+        [recipients]
+      );
+      await connection.commit();
+      res.status(201).json({
+        message: "Meeting notice saved as a draft.",
+        notice_id: noticeResult.insertId,
+      });
+    } catch (error) {
+      if (connection) await connection.rollback();
+      console.error("Create meeting notice error:", error.message);
+      if (error.code === "ER_NO_SUCH_TABLE") {
+        return res.status(503).json({
+          message: "Meeting notices are not set up yet. Apply the 20261105_add_meeting_notices.sql migration.",
+        });
+      }
+      res.status(500).json({ message: "Unable to save the meeting notice." });
+    } finally {
+      if (connection) connection.release();
+    }
+  }
+);
+
+app.post(
+  "/api/meeting-notices/:notice_id/send",
+  requireAuth,
+  requireRole("admin", "trainer"),
+  noticeSendLimiter,
+  async (req, res) => {
+    const smsConfiguration = sendSMS.configuration();
+    if (!smsConfiguration.configured) {
+      return res.status(503).json({
+        message: smsConfiguration.message,
+      });
+    }
+
+    const noticeId = Number(req.params.notice_id);
+    if (!Number.isInteger(noticeId) || noticeId <= 0) {
+      return res.status(400).json({ message: "Invalid meeting notice." });
+    }
+
+    let connection;
+    let notice;
+    let recipients;
+
+    try {
+      connection = await pool.getConnection();
+      await connection.beginTransaction();
+      const [notices] = await connection.execute(
+        "SELECT notice_id, event_id, message, status FROM `Meeting_Notices` WHERE notice_id = ? FOR UPDATE",
+        [noticeId]
+      );
+      notice = notices[0];
+      if (!notice) {
+        await connection.rollback();
+        return res.status(404).json({ message: "Meeting notice not found." });
+      }
+      if (!["draft", "partial", "failed"].includes(notice.status)) {
+        await connection.rollback();
+        return res.status(409).json({ message: "This meeting notice cannot be sent in its current state." });
+      }
+
+      const [pendingRecipients] = await connection.execute(
+        `SELECT r.farmers_id, f.full_name, f.farmers_contact,
+          e.event_name, e.event_date, e.event_location
+        FROM \`Meeting_Notice_Recipients\` r
+        JOIN \`Farmers\` f ON f.farmers_id = r.farmers_id
+        JOIN \`Events\` e ON e.event_id = ?
+        WHERE r.notice_id = ? AND r.delivery_status IN ('pending', 'failed')`,
+        [notice.event_id, noticeId]
+      );
+      recipients = pendingRecipients;
+      if (recipients.length === 0) {
+        await connection.rollback();
+        return res.status(409).json({ message: "This notice has no recipients waiting for delivery." });
+      }
+
+      await connection.execute(
+        "UPDATE `Meeting_Notices` SET status = 'sending' WHERE notice_id = ?",
+        [noticeId]
+      );
+      await connection.commit();
+    } catch (error) {
+      if (connection) await connection.rollback();
+      console.error("Prepare meeting notice delivery error:", error.message);
+      if (error.code === "ER_NO_SUCH_TABLE") {
+        return res.status(503).json({
+          message: "Meeting notices are not set up yet. Apply the 20261105_add_meeting_notices.sql migration.",
+        });
+      }
+      return res.status(500).json({ message: "Unable to prepare meeting notice delivery." });
+    } finally {
+      if (connection) connection.release();
+    }
+
+    const deliveryResults = [];
+    for (let index = 0; index < recipients.length; index += 5) {
+      const batch = recipients.slice(index, index + 5);
+      const batchResults = await Promise.all(batch.map(async (recipient) => {
+        const phone = typeof recipient.farmers_contact === "string"
+          ? recipient.farmers_contact.trim()
+          : "";
+        const normalizedPhone = sendSMS.normalizePhoneNumber(phone);
+
+        if (!normalizedPhone) {
+          return {
+            farmers_id: recipient.farmers_id,
+            status: "failed",
+            error: "Phone number must use international format, for example +254712345678.",
+          };
+        }
+
+        const eventDate = recipient.event_date
+          ? String(recipient.event_date).slice(0, 10)
+          : "To be confirmed";
+        const location = recipient.event_location || "To be confirmed";
+        const text = `Hello ${recipient.full_name || "Farmer"}, ${notice.message} Training: ${recipient.event_name}. Date: ${eventDate}. Location: ${location}.`;
+
+        try {
+          const providerMessageId = await sendSMS(normalizedPhone, text);
+          return { farmers_id: recipient.farmers_id, status: "sent", providerMessageId };
+        } catch (error) {
+          const errorMessage = error.name === "AbortError"
+            ? "SMS provider request timed out."
+            : error.message;
+          console.error(`Meeting notice ${noticeId} delivery failed for farmer ${recipient.farmers_id}:`, errorMessage);
+          return { farmers_id: recipient.farmers_id, status: "failed", error: errorMessage };
+        }
+      }));
+      deliveryResults.push(...batchResults);
+    }
+
+    let resultConnection;
+    try {
+      resultConnection = await pool.getConnection();
+      await resultConnection.beginTransaction();
+      for (const result of deliveryResults) {
+        await resultConnection.execute(
+          `UPDATE \`Meeting_Notice_Recipients\`
+          SET delivery_status = ?, provider_message_id = ?, error_message = ?,
+            sent_at = CASE WHEN ? = 'sent' THEN CURRENT_TIMESTAMP(6) ELSE NULL END
+          WHERE notice_id = ? AND farmers_id = ?`,
+          [
+            result.status,
+            result.providerMessageId || null,
+            result.error || null,
+            result.status,
+            noticeId,
+            result.farmers_id,
+          ]
+        );
+      }
+
+      const [counts] = await resultConnection.execute(
+        `SELECT COUNT(*) AS recipient_count,
+          SUM(CASE WHEN delivery_status = 'sent' THEN 1 ELSE 0 END) AS sent_count,
+          SUM(CASE WHEN delivery_status != 'sent' THEN 1 ELSE 0 END) AS failed_count
+        FROM \`Meeting_Notice_Recipients\` WHERE notice_id = ?`,
+        [noticeId]
+      );
+      const sentCount = Number(counts[0].sent_count);
+      const failedCount = Number(counts[0].failed_count);
+      const status = failedCount === 0 ? "sent" : sentCount > 0 ? "partial" : "failed";
+      await resultConnection.execute(
+        `UPDATE \`Meeting_Notices\` SET status = ?,
+          sent_at = CASE WHEN ? = 'sent' THEN CURRENT_TIMESTAMP(6) ELSE NULL END
+        WHERE notice_id = ?`,
+        [status, status, noticeId]
+      );
+      await resultConnection.commit();
+      res.json({
+        message: "SMS delivery attempt completed.",
+        status,
+        sent_count: sentCount,
+        failed_count: failedCount,
+      });
+    } catch (error) {
+      if (resultConnection) await resultConnection.rollback();
+      console.error("Save meeting notice delivery results error:", error.message);
+      res.status(500).json({
+        message: "Delivery was attempted, but its results could not be saved. Check the notice history before retrying.",
+      });
+    } finally {
+      if (resultConnection) resultConnection.release();
+    }
+  }
+);
 
 app.get("/api/test-db", requireAuth, requireRole("admin"), async (req, res) => {
   try {

@@ -4,11 +4,31 @@ import "./App.css";
 
 const API = (import.meta.env.VITE_API_URL || "/api").replace(/\/$/, "");
 
+const loginRoles = [
+  {
+    role: "admin",
+    title: "Administrator",
+    description: "Manage users, farmers, trainers, events, attendance, and meeting notices.",
+  },
+  {
+    role: "trainer",
+    title: "Trainer",
+    description: "Register farmers, plan field training, record attendance, and track product adoption.",
+  },
+  {
+    role: "partner",
+    title: "Agrovet partner",
+    description: "View training events and follow product adoption.",
+  },
+];
+
 const sections = [
   { name: "Dashboard", icon: "▦" },
+  { name: "User Accounts", icon: "♙" },
   { name: "Farmers", icon: "♙" },
   { name: "Trainers", icon: "♧" },
   { name: "Training Events", icon: "▣" },
+  { name: "Meeting Notices", icon: "✉" },
   { name: "Attendance", icon: "✓" },
   { name: "Product Adoption", icon: "↗" },
   { name: "Expenses", icon: "$" },
@@ -168,12 +188,625 @@ function displayValue(value) {
   return String(value);
 }
 
+function getWhatsAppNumber(value) {
+  if (typeof value !== "string") return "";
+  const phone = value.trim().replace(/[\s()-]/g, "");
+
+  if (/^0[1-9]\d{8,9}$/.test(phone)) {
+    return `254${phone.slice(1)}`;
+  }
+  if (/^\+?[1-9]\d{7,14}$/.test(phone)) {
+    return phone.replace(/^\+/, "");
+  }
+  return "";
+}
+
+function UserAccounts() {
+  const [accounts, setAccounts] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [credentials, setCredentials] = useState({
+    username: "",
+    password: "",
+    role: "trainer",
+  });
+
+  const loadAccounts = useCallback(async () => {
+    setLoading(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${API}/user-accounts`, {
+        credentials: "include",
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.message || "Unable to load user accounts.");
+      }
+      if (!Array.isArray(result)) {
+        throw new Error("User account service returned an invalid response.");
+      }
+      setAccounts(result);
+    } catch (requestError) {
+      setError(requestError.message || "Unable to load user accounts.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    Promise.resolve().then(loadAccounts);
+  }, [loadAccounts]);
+
+  async function createAccount(event) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const response = await fetch(`${API}/user-accounts`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(credentials),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.message || "Unable to create the account.");
+      }
+      if (typeof result?.account?.username !== "string") {
+        throw new Error("User account service returned an invalid response.");
+      }
+      setCredentials({ username: "", password: "", role: "trainer" });
+      setNotice(`${result.account.role === "partner" ? "Agrovet partner" : "Trainer"} account "${result.account.username}" created.`);
+      await loadAccounts();
+    } catch (requestError) {
+      setError(requestError.message || "Unable to create the account.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="records-panel account-management">
+      <div className="section-heading">
+        <div>
+          <h2>User Accounts</h2>
+          <p>Create trainer and Agrovet partner sign-ins. These accounts cannot access admin tools.</p>
+        </div>
+      </div>
+
+      {error && <div className="alert error-alert" role="alert">{error}</div>}
+      {notice && <div className="alert" role="status">{notice}</div>}
+
+      <form className="account-form" onSubmit={createAccount}>
+        <h3>Create a user login</h3>
+        <div className="account-form-fields">
+          <label>
+            Account role
+            <select
+              value={credentials.role}
+              onChange={(event) =>
+                setCredentials((previous) => ({ ...previous, role: event.target.value }))
+              }
+            >
+              <option value="trainer">Trainer</option>
+              <option value="partner">Agrovet partner</option>
+            </select>
+          </label>
+          <label>
+            Username
+            <input
+              autoComplete="off"
+              minLength={3}
+              maxLength={80}
+              pattern="[a-zA-Z0-9._-]+"
+              required
+              value={credentials.username}
+              onChange={(event) =>
+                setCredentials((previous) => ({ ...previous, username: event.target.value }))
+              }
+            />
+          </label>
+          <label>
+            Temporary password
+            <input
+              type="password"
+              autoComplete="new-password"
+              minLength={12}
+              maxLength={1024}
+              required
+              value={credentials.password}
+              onChange={(event) =>
+                setCredentials((previous) => ({ ...previous, password: event.target.value }))
+              }
+            />
+            <span>Use at least 12 characters and share it securely with the account holder.</span>
+          </label>
+          <button className="primary-button" type="submit" disabled={saving}>
+            {saving ? "Creating..." : "Create account"}
+          </button>
+        </div>
+      </form>
+
+      <div className="account-list">
+        <div className="section-heading">
+          <div>
+            <h3>Existing user logins</h3>
+            <p>Only usernames and account status are shown here.</p>
+          </div>
+          <button className="secondary-button" type="button" onClick={loadAccounts} disabled={loading}>
+            Refresh
+          </button>
+        </div>
+        {loading ? (
+          <p className="empty-state">Loading user accounts...</p>
+        ) : accounts.length === 0 ? (
+          <p className="empty-state">No user accounts have been created yet.</p>
+        ) : (
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr><th>Username</th><th>Role</th><th>Status</th><th>Created</th></tr>
+              </thead>
+              <tbody>
+                {accounts.map((account) => (
+                  <tr key={account.user_id}>
+                    <td>{account.username}</td>
+                    <td>{account.role === "partner" ? "Agrovet partner" : "Trainer"}</td>
+                    <td>{account.is_active ? "Active" : "Inactive"}</td>
+                    <td>{displayValue(account.created_at)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function MeetingNotices({ events, farmers }) {
+  const [notices, setNotices] = useState([]);
+  const [smsConfigured, setSmsConfigured] = useState(false);
+  const [smsSetupMessage, setSmsSetupMessage] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [sendingId, setSendingId] = useState(null);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [location, setLocation] = useState("");
+  const [draft, setDraft] = useState({ event_id: "", message: "", farmer_ids: [] });
+
+  const loadNotices = useCallback(async () => {
+    setLoading(true);
+    setError("");
+
+    try {
+      const response = await fetch(`${API}/meeting-notices`, {
+        credentials: "include",
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.message || "Unable to load meeting notices.");
+      }
+      if (
+        !Array.isArray(result?.notices) ||
+        typeof result.smsConfigured !== "boolean" ||
+        typeof result.smsSetupMessage !== "string"
+      ) {
+        throw new Error("Meeting notice service returned an invalid response.");
+      }
+      setNotices(result.notices);
+      setSmsConfigured(result.smsConfigured);
+      setSmsSetupMessage(result.smsSetupMessage);
+    } catch (requestError) {
+      setError(requestError.message || "Unable to load meeting notices.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    Promise.resolve().then(loadNotices);
+  }, [loadNotices]);
+
+  const locations = [...new Set(
+    farmers.map((farmer) => farmer.farmers_lacation).filter(Boolean)
+  )].sort();
+  const filteredFarmers = farmers.filter((farmer) =>
+    (!location || farmer.farmers_lacation === location)
+  );
+  const eligibleFarmers = filteredFarmers.filter((farmer) => {
+    return Boolean(getWhatsAppNumber(farmer.farmers_contact));
+  });
+  const selectedIds = new Set(draft.farmer_ids);
+
+  function toggleFarmer(farmerId) {
+    setDraft((previous) => {
+      const selected = new Set(previous.farmer_ids);
+      if (selected.has(farmerId)) selected.delete(farmerId);
+      else if (selected.size < 50) selected.add(farmerId);
+      return { ...previous, farmer_ids: [...selected] };
+    });
+  }
+
+  function toggleAllEligible() {
+    setDraft((previous) => {
+      const eligibleIds = eligibleFarmers.map((farmer) => farmer.farmers_id);
+      const allSelected = eligibleIds.every((id) => previous.farmer_ids.includes(id));
+      const remaining = previous.farmer_ids.filter((id) => !eligibleIds.includes(id));
+      const next = allSelected ? remaining : [...remaining, ...eligibleIds].slice(0, 50);
+      return { ...previous, farmer_ids: next };
+    });
+  }
+
+  function openWhatsApp(farmer) {
+    const event = events.find((item) => String(item.event_id) === String(draft.event_id));
+    const phone = getWhatsAppNumber(farmer.farmers_contact);
+    if (!event || !phone || !draft.message.trim()) return;
+
+    const message = `Hello ${farmer.full_name || "Farmer"}, ${draft.message.trim()} Training: ${event.event_name}. Date: ${displayValue(event.event_date)}. Location: ${event.event_location || "To be confirmed"}.`;
+    const url = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+
+  async function saveDraft(event) {
+    event.preventDefault();
+    setSaving(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const response = await fetch(`${API}/meeting-notices`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(draft),
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.message || "Unable to save the meeting notice.");
+      }
+      setDraft({ event_id: "", message: "", farmer_ids: [] });
+      setNotice("Meeting notice saved as a draft. Review it before sending.");
+      await loadNotices();
+    } catch (requestError) {
+      setError(requestError.message || "Unable to save the meeting notice.");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function saveAndSend(event) {
+    event.preventDefault();
+    if (!smsConfigured) return;
+
+    const recipientCount = draft.farmer_ids.length;
+    if (
+      !window.confirm(
+        `Send this SMS notice to ${recipientCount} selected farmer(s)? Your provider may charge for each message. Only message farmers who agreed to receive SMS notices.`
+      )
+    ) {
+      return;
+    }
+
+    setSaving(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const createResponse = await fetch(`${API}/meeting-notices`, {
+        method: "POST",
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(draft),
+      });
+      const created = await createResponse.json().catch(() => null);
+      if (!createResponse.ok || !Number.isInteger(created?.notice_id)) {
+        throw new Error(created?.message || "Unable to save the meeting notice.");
+      }
+
+      setSendingId(created.notice_id);
+      const sendResponse = await fetch(`${API}/meeting-notices/${created.notice_id}/send`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const result = await sendResponse.json().catch(() => null);
+      if (!sendResponse.ok) {
+        await loadNotices();
+        throw new Error(
+          `${result?.message || "SMS submission failed."} The notice was saved as a draft and is available in Notice history.`
+        );
+      }
+
+      setDraft({ event_id: "", message: "", farmer_ids: [] });
+      setNotice(
+        `${result.sent_count} SMS accepted by the provider; ${result.failed_count} failed. Acceptance does not confirm delivery to a phone.`
+      );
+      await loadNotices();
+    } catch (requestError) {
+      setError(requestError.message || "Unable to send the meeting notice.");
+    } finally {
+      setSaving(false);
+      setSendingId(null);
+    }
+  }
+
+  async function sendNotice(item) {
+    const pendingCount = Number(item.recipient_count) - Number(item.sent_count);
+    if (
+      !window.confirm(
+        `Submit SMS notices for up to ${pendingCount} farmer(s)? Your provider may charge for each message. Only message farmers who agreed to receive SMS notices.`
+      )
+    ) {
+      return;
+    }
+
+    setSendingId(item.notice_id);
+    setError("");
+    setNotice("");
+    try {
+      const response = await fetch(`${API}/meeting-notices/${item.notice_id}/send`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) {
+        throw new Error(result?.message || "Unable to submit meeting notice.");
+      }
+      setNotice(
+        `${result.sent_count} SMS accepted by the provider; ${result.failed_count} failed. Acceptance does not confirm delivery to a phone.`
+      );
+      await loadNotices();
+    } catch (requestError) {
+      setError(requestError.message || "Unable to submit meeting notice.");
+    } finally {
+      setSendingId(null);
+    }
+  }
+
+  return (
+    <section className="records-panel meeting-notices">
+      <div className="section-heading">
+        <div>
+          <h2>Meeting Notices</h2>
+          <p>Prepare an SMS invitation or open a personalized WhatsApp message for registered farmers.</p>
+        </div>
+      </div>
+
+      {!smsConfigured && (
+        <div className="alert" role="status">
+          {smsSetupMessage} You can save drafts now, but SMS sending will stay disabled until this is fixed.
+        </div>
+      )}
+      {error && <div className="alert error-alert" role="alert">{error}</div>}
+      {notice && <div className="alert" role="status">{notice}</div>}
+
+      <form className="notice-form" onSubmit={saveDraft}>
+        <h3>Prepare a meeting invitation</h3>
+        <label>
+          Training event
+          <select
+            required
+            value={draft.event_id}
+            onChange={(event) => setDraft((previous) => ({
+              ...previous,
+              event_id: event.target.value,
+            }))}
+          >
+            <option value="">Select a training event</option>
+            {events.map((event) => (
+              <option key={event.event_id} value={event.event_id}>
+                {event.event_name} — {displayValue(event.event_date)} ({event.event_location || "Location to be confirmed"})
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <label>
+          Message to farmers
+          <textarea
+            required
+            maxLength={500}
+            rows={4}
+            placeholder="Write a short invitation or meeting reminder."
+            value={draft.message}
+            onChange={(event) => setDraft((previous) => ({
+              ...previous,
+              message: event.target.value,
+            }))}
+          />
+          <span className="notice-hint">
+            Event name, date, and location will be added automatically. {draft.message.length}/500 characters.
+          </span>
+        </label>
+
+        <div className="recipient-picker">
+          <div className="recipient-picker-heading">
+            <div>
+              <strong>Choose farmer recipients</strong>
+              <span>{draft.farmer_ids.length} selected (maximum 50 per notice)</span>
+            </div>
+            <select
+              aria-label="Filter farmers by location"
+              value={location}
+              onChange={(event) => setLocation(event.target.value)}
+            >
+              <option value="">All locations</option>
+              {locations.map((item) => <option key={item} value={item}>{item}</option>)}
+            </select>
+          </div>
+          <div className="recipient-actions">
+            <button
+              className="text-button"
+              type="button"
+              onClick={toggleAllEligible}
+              disabled={eligibleFarmers.length === 0}
+            >
+              Select eligible in this list
+            </button>
+            <button
+              className="text-button"
+              type="button"
+              onClick={() => setDraft((previous) => ({ ...previous, farmer_ids: [] }))}
+              disabled={draft.farmer_ids.length === 0}
+            >
+              Clear selection
+            </button>
+          </div>
+          <div className="recipient-list">
+            {filteredFarmers.length === 0 ? (
+              <p className="empty-state">No farmers are registered for this location.</p>
+            ) : filteredFarmers.map((farmer) => {
+              const eligible = Boolean(getWhatsAppNumber(farmer.farmers_contact));
+              return (
+                <div key={farmer.farmers_id} className="recipient-option-row">
+                  <label className="recipient-option">
+                    <input
+                      type="checkbox"
+                      checked={selectedIds.has(farmer.farmers_id)}
+                      disabled={!eligible || (
+                        !selectedIds.has(farmer.farmers_id) && draft.farmer_ids.length >= 50
+                      )}
+                      onChange={() => toggleFarmer(farmer.farmers_id)}
+                    />
+                    <span>{farmer.full_name || `Farmer #${farmer.farmers_id}`}</span>
+                    <small>{eligible ? farmer.farmers_lacation || "Location not listed" : "Valid phone number required"}</small>
+                  </label>
+                  <button
+                    className="secondary-button recipient-whatsapp"
+                    type="button"
+                    disabled={
+                      !eligible || !selectedIds.has(farmer.farmers_id) ||
+                      !draft.event_id || !draft.message.trim()
+                    }
+                    onClick={() => openWhatsApp(farmer)}
+                    aria-label={`Open WhatsApp message for ${farmer.full_name || "farmer"}`}
+                  >
+                    WhatsApp
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          <p className="notice-hint">
+            Select a farmer and choose WhatsApp to open a prefilled chat; review it and press Send in WhatsApp. Nothing is sent automatically or tracked in notice history. Contact farmers only with their consent.
+          </p>
+        </div>
+
+        <button
+          className="primary-button"
+          type="submit"
+          disabled={saving || !draft.event_id || draft.farmer_ids.length === 0 || !draft.message.trim()}
+        >
+          {saving ? "Saving draft..." : "Save notice draft"}
+        </button>
+        <button
+          className="primary-button"
+          type="button"
+          disabled={
+            !smsConfigured || saving || sendingId !== null ||
+            !draft.event_id || draft.farmer_ids.length === 0 || !draft.message.trim()
+          }
+          onClick={saveAndSend}
+          title={!smsConfigured ? smsSetupMessage : undefined}
+        >
+          {sendingId !== null ? "Submitting SMS..." : "Save & send SMS"}
+        </button>
+        {!smsConfigured && (
+          <span className="notice-hint">
+            Add the Africa's Talking API key and username on the server to enable SMS sending. You can save the notice as a draft meanwhile.
+          </span>
+        )}
+      </form>
+
+      <div className="notice-history">
+        <div className="section-heading">
+          <div>
+            <h3>Notice history</h3>
+            <p>Review drafts and SMS submission results.</p>
+          </div>
+          <button className="secondary-button" type="button" onClick={loadNotices} disabled={loading}>
+            Refresh
+          </button>
+        </div>
+        {loading ? (
+          <p className="empty-state">Loading notices...</p>
+        ) : notices.length === 0 ? (
+          <p className="empty-state">No meeting notices have been prepared.</p>
+        ) : (
+          <div className="table-wrapper">
+            <table>
+              <thead>
+                <tr>
+                  <th>Meeting</th>
+                  <th>SMS preview</th>
+                  <th>Recipients</th>
+                  <th>Status</th>
+                  <th>Prepared by</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                {notices.map((item) => {
+                  const canSend = smsConfigured &&
+                    ["draft", "partial", "failed"].includes(item.status) &&
+                    Number(item.sent_count) < Number(item.recipient_count);
+                  return (
+                    <tr key={item.notice_id}>
+                      <td>
+                        <strong>{item.event_name}</strong>
+                        <span className="notice-event-details">
+                          {displayValue(item.event_date)} · {item.event_location || "Location to be confirmed"}
+                        </span>
+                      </td>
+                      <td>
+                        <details className="sms-preview">
+                          <summary>Review message</summary>
+                          <p>
+                            Hello Farmer, {item.message} Training: {item.event_name}. Date: {displayValue(item.event_date)}. Location: {item.event_location || "To be confirmed"}.
+                          </p>
+                        </details>
+                      </td>
+                      <td>{item.sent_count}/{item.recipient_count} accepted</td>
+                      <td><span className={`notice-status status-${item.status}`}>{item.status}</span></td>
+                      <td>{item.created_by}</td>
+                      <td>
+                        {canSend ? (
+                          <button
+                            className="secondary-button"
+                            type="button"
+                            disabled={sendingId === item.notice_id}
+                            onClick={() => sendNotice(item)}
+                          >
+                            {sendingId === item.notice_id ? "Submitting..." : "Review & send"}
+                          </button>
+                        ) : item.status === "sent" ? "Submitted" : "Draft"}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
 function App() {
   const [active, setActive] = useState("Dashboard");
   const [user, setUser] = useState(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [loginLoading, setLoginLoading] = useState(false);
   const [loginError, setLoginError] = useState("");
+  const [selectedLoginRole, setSelectedLoginRole] = useState(null);
   const [credentials, setCredentials] = useState({ username: "", password: "" });
   const [records, setRecords] = useState({});
   const [loading, setLoading] = useState(true);
@@ -293,6 +926,11 @@ function App() {
 
   async function signIn(event) {
     event.preventDefault();
+    if (!selectedLoginRole) {
+      setLoginError("Choose your account type before signing in.");
+      return;
+    }
+
     setLoginLoading(true);
     setLoginError("");
 
@@ -301,7 +939,7 @@ function App() {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(credentials),
+        body: JSON.stringify({ ...credentials, expectedRole: selectedLoginRole }),
       });
       const responseBody = await response.text();
       let result = {};
@@ -324,6 +962,7 @@ function App() {
       }
       setUser(result.user);
       setCredentials({ username: "", password: "" });
+      setSelectedLoginRole(null);
       setActive("Dashboard");
     } catch (error) {
       setLoginError(error.message || "Unable to sign in.");
@@ -474,9 +1113,11 @@ function App() {
   const roleSections = {
     admin: sections.map((section) => section.name),
     trainer: [
+      "Dashboard",
       "Farmers",
       "Trainers",
       "Training Events",
+      "Meeting Notices",
       "Attendance",
       "Product Adoption",
       "Training Topics",
@@ -504,6 +1145,8 @@ function App() {
   }
 
   if (!user) {
+    const selectedRole = loginRoles.find(({ role }) => role === selectedLoginRole);
+
     return (
       <main className="login-page">
         <form className="login-panel" onSubmit={signIn}>
@@ -513,43 +1156,86 @@ function App() {
             alt="Atlantis Life Science, for a better life"
           />
           <span className="eyebrow">AGRICULTURE TRAINING SYSTEM</span>
-          <h1>Sign in</h1>
-          <p className="login-description">Access your field training workspace.</p>
+          {!selectedRole ? (
+            <>
+              <h1>Choose your workspace</h1>
+              <p className="login-description">Select the role that matches your account.</p>
+              {loginError && <div className="alert error-alert">{loginError}</div>}
+              <div className="login-role-list">
+                {loginRoles.map(({ role, title, description }) => (
+                  <button
+                    className="login-role-card"
+                    key={role}
+                    type="button"
+                    onClick={() => {
+                      setSelectedLoginRole(role);
+                      setCredentials((previous) => ({ ...previous, password: "" }));
+                      setLoginError("");
+                    }}
+                  >
+                    <span className={`login-role-badge role-${role}`}>
+                      {role === "admin" ? "A" : role === "trainer" ? "T" : "P"}
+                    </span>
+                    <span className="login-role-copy">
+                      <strong>{title}</strong>
+                      <span>{description}</span>
+                    </span>
+                    <span className="login-role-arrow" aria-hidden="true">→</span>
+                  </button>
+                ))}
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                className="login-back-button"
+                type="button"
+                onClick={() => {
+                  setSelectedLoginRole(null);
+                  setLoginError("");
+                }}
+              >
+                ← Change workspace
+              </button>
+              <h1>{selectedRole.title} sign in</h1>
+              <p className="login-description">{selectedRole.description}</p>
 
-          {loginError && <div className="alert error-alert">{loginError}</div>}
+              {loginError && <div className="alert error-alert">{loginError}</div>}
 
-          <label className="login-field">
-            Username
-            <input
-              autoComplete="username"
-              required
-              value={credentials.username}
-              onChange={(event) =>
-                setCredentials((previous) => ({
-                  ...previous,
-                  username: event.target.value,
-                }))
-              }
-            />
-          </label>
-          <label className="login-field">
-            Password
-            <input
-              type="password"
-              autoComplete="current-password"
-              required
-              value={credentials.password}
-              onChange={(event) =>
-                setCredentials((previous) => ({
-                  ...previous,
-                  password: event.target.value,
-                }))
-              }
-            />
-          </label>
-          <button className="primary-button login-submit" type="submit" disabled={loginLoading}>
-            {loginLoading ? "Signing in..." : "Sign in"}
-          </button>
+              <label className="login-field">
+                Username
+                <input
+                  autoComplete="username"
+                  required
+                  value={credentials.username}
+                  onChange={(event) =>
+                    setCredentials((previous) => ({
+                      ...previous,
+                      username: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+              <label className="login-field">
+                Password
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={credentials.password}
+                  onChange={(event) =>
+                    setCredentials((previous) => ({
+                      ...previous,
+                      password: event.target.value,
+                    }))
+                  }
+                />
+              </label>
+              <button className="primary-button login-submit" type="submit" disabled={loginLoading}>
+                {loginLoading ? "Signing in..." : `Sign in as ${selectedRole.title}`}
+              </button>
+            </>
+          )}
         </form>
       </main>
     );
@@ -603,30 +1289,57 @@ function App() {
               <strong>{user.username}</strong>
               <p>{roleLabel}</p>
             </div>
+            <span className={`role-chip role-${user.role}`}>{user.role}</span>
             <button className="secondary-button logout-button" type="button" onClick={signOut}>
               Sign out
             </button>
           </div>
         </header>
 
-        {active === "Dashboard" ? (
+        {active === "User Accounts" ? (
+          <UserAccounts />
+        ) : active === "Meeting Notices" ? (
+          <MeetingNotices
+            events={records["Training Events"] || []}
+            farmers={records.Farmers || []}
+          />
+        ) : active === "Dashboard" ? (
           <section className="dashboard">
             <div className="welcome-panel">
               <div>
-                <span className="eyebrow">LIVESTOCK MANAGEMENT</span>
-                <h2>Field training, connected to farmer outcomes</h2>
+                <span className="eyebrow">
+                  {user.role === "trainer" ? "TRAINER FIELD WORKSPACE" : "LIVESTOCK MANAGEMENT"}
+                </span>
+                <h2>
+                  {user.role === "trainer"
+                    ? "Plan training and support farmers in your field"
+                    : "Field training, connected to farmer outcomes"}
+                </h2>
                 <p>
-                  Coordinate regional training, capture farmer attendance and
-                  local animal-health needs, and track product adoption from
-                  one connected operations hub.
+                  {user.role === "trainer"
+                    ? "Record farmer visits, organize training events, capture attendance, and follow product adoption."
+                    : "Coordinate regional training, capture farmer attendance and local animal-health needs, and track product adoption from one connected operations hub."}
                 </p>
                 <button
                   className="primary-button"
                   type="button"
-                  onClick={() => setActive(user.role === "partner" ? "Training Events" : "Farmers")}
+                  onClick={() =>
+                    setActive(user.role === "partner" || user.role === "trainer"
+                      ? "Training Events"
+                      : "Farmers")
+                  }
                 >
-                  {user.role === "partner" ? "View Events" : "View Farmers"} <span>→</span>
+                  {user.role === "admin" ? "View Farmers" : "View Training Events"} <span>→</span>
                 </button>
+                {user.role === "trainer" && (
+                  <button
+                    className="secondary-button dashboard-notice-button"
+                    type="button"
+                    onClick={() => setActive("Meeting Notices")}
+                  >
+                    Write & send farmer notice
+                  </button>
+                )}
               </div>
               <div className="welcome-icon">🐄</div>
             </div>
