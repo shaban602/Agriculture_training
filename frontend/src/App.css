@@ -2056,23 +2056,44 @@ button.stat-card {
   font-size: 10px;
 }
 
-.sms-preview {
-  min-width: 180px;
-  max-width: 300px;
-  color: #526256;
+.notification-list {
+  display: grid;
+  gap: 12px;
+}
+
+.notification-card {
+  border: 1px solid #e2e8e1;
+  border-radius: 10px;
+  background: #fff;
+  padding: 16px;
+}
+
+.notification-card.unread {
+  border-left: 4px solid var(--green);
+  background: #f7fbf8;
+}
+
+.notification-card-heading {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.notification-card-heading h3 {
+  margin: 0;
+  color: #34493a;
+  font-size: 14px;
+}
+
+.notification-card-heading span {
+  color: #78847c;
   font-size: 10px;
 }
 
-.sms-preview summary {
-  color: var(--green-dark);
-  cursor: pointer;
-  font-weight: 700;
-}
-
-.sms-preview p {
-  margin: 7px 0 0;
-  line-height: 1.6;
-  white-space: normal;
+.notification-card p {
+  color: #526256;
+  line-height: 1.65;
+  white-space: pre-wrap;
 }
 
 .notice-status {

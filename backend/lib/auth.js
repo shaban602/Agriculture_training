@@ -1,10 +1,14 @@
+
 const crypto = require("crypto");
 const { promisify } = require("util");
 const pool = require("../config/db");
 
 const scrypt = promisify(crypto.scrypt);
 const sessionDurationSeconds = 8 * 60 * 60;
-const allowedRoles = new Set(["admin", "trainer", "partner"]);
+
+// Added farmer to the supported account roles.
+const allowedRoles = new Set(["admin", "trainer", "partner", "farmer"]);
+
 const isProduction = process.env.NODE_ENV === "production";
 const sessionSecret = process.env.SESSION_SECRET || (
   isProduction ? "" : crypto.randomBytes(32).toString("hex")
@@ -51,6 +55,7 @@ function parseSessionToken(token) {
 
   const expected = Buffer.from(signPayload(payload));
   const received = Buffer.from(signature);
+
   if (
     expected.length !== received.length ||
     !crypto.timingSafeEqual(expected, received)
@@ -60,6 +65,7 @@ function parseSessionToken(token) {
 
   try {
     const session = JSON.parse(Buffer.from(payload, "base64url").toString());
+
     if (
       !Number.isInteger(session.id) ||
       typeof session.username !== "string" ||
@@ -78,7 +84,10 @@ function parseSessionToken(token) {
 
 function getCookie(req, name) {
   const cookies = (req.headers.cookie || "").split(";");
-  const entry = cookies.find((cookie) => cookie.trim().startsWith(`${name}=`));
+  const entry = cookies.find((cookie) =>
+    cookie.trim().startsWith(`${name}=`)
+  );
+
   if (!entry) return "";
 
   try {
@@ -97,42 +106,69 @@ function sessionCookie(token, maxAge = sessionDurationSeconds) {
     `Max-Age=${maxAge}`,
   ];
 
-  if (isProduction || sameSiteSetting === "none") parts.push("Secure");
+  if (isProduction || sameSiteSetting === "none") {
+    parts.push("Secure");
+  }
+
   return parts.join("; ");
 }
 
 async function requireAuth(req, res, next) {
   const session = parseSessionToken(getCookie(req, "session"));
+
   if (!session) {
-    return res.status(401).json({ message: "Please sign in to continue." });
+    return res.status(401).json({
+      message: "Please sign in to continue.",
+    });
   }
 
   try {
     const [users] = await pool.execute(
-      "SELECT user_id, username, role FROM `Users` WHERE user_id = ? AND is_active = 1 LIMIT 1",
+      `SELECT user_id, username, role, farmer_id
+       FROM \`Users\`
+       WHERE user_id = ? AND is_active = 1
+       LIMIT 1`,
       [session.id]
     );
+
     const user = users[0];
+
     if (!user) {
-      return res.status(401).json({ message: "Your session is no longer active." });
+      return res.status(401).json({
+        message: "Your session is no longer active.",
+      });
+    }
+
+    // Farmer accounts must be linked to an existing farmer record.
+    if (user.role === "farmer" && !user.farmer_id) {
+      return res.status(403).json({
+        message: "This farmer account is not linked to a farmer record.",
+      });
     }
 
     req.user = {
       id: user.user_id,
       username: user.username,
       role: user.role,
+      farmerId: user.farmer_id || null,
     };
+
     next();
   } catch (error) {
     console.error("Session verification error:", error.message);
-    res.status(503).json({ message: "Unable to verify your session." });
+
+    res.status(503).json({
+      message: "Unable to verify your session.",
+    });
   }
 }
 
 function requireRole(...roles) {
   return (req, res, next) => {
     if (!req.user || !roles.includes(req.user.role)) {
-      return res.status(403).json({ message: "You do not have permission for this action." });
+      return res.status(403).json({
+        message: "You do not have permission for this action.",
+      });
     }
 
     next();
@@ -142,6 +178,7 @@ function requireRole(...roles) {
 async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
   const derivedKey = await scrypt(password, salt, 64);
+
   return `scrypt$${salt.toString("base64url")}$${derivedKey.toString("base64url")}`;
 }
 
@@ -149,13 +186,20 @@ async function verifyPassword(password, storedHash) {
   if (typeof storedHash !== "string") return false;
 
   const [algorithm, saltValue, hashValue, extra] = storedHash.split("$");
-  if (algorithm !== "scrypt" || !saltValue || !hashValue || extra) return false;
+
+  if (algorithm !== "scrypt" || !saltValue || !hashValue || extra) {
+    return false;
+  }
 
   try {
     const salt = Buffer.from(saltValue, "base64url");
     const expected = Buffer.from(hashValue, "base64url");
     const actual = await scrypt(password, salt, expected.length);
-    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+
+    return (
+      expected.length === actual.length &&
+      crypto.timingSafeEqual(expected, actual)
+    );
   } catch {
     return false;
   }

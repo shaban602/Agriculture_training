@@ -20,6 +20,11 @@ const loginRoles = [
     title: "Agrovet partner",
     description: "View training events and follow product adoption.",
   },
+  {
+    role: "farmer",
+    title: "Farmer",
+    description: "View meeting invitations and other notifications.",
+  },
 ];
 
 const sections = [
@@ -29,6 +34,7 @@ const sections = [
   { name: "Trainers", icon: "♧" },
   { name: "Training Events", icon: "▣" },
   { name: "Meeting Notices", icon: "✉" },
+  { name: "Notifications", icon: "✉" },
   { name: "Attendance", icon: "✓" },
   { name: "Product Adoption", icon: "↗" },
   { name: "Expenses", icon: "$" },
@@ -188,21 +194,9 @@ function displayValue(value) {
   return String(value);
 }
 
-function getWhatsAppNumber(value) {
-  if (typeof value !== "string") return "";
-  const phone = value.trim().replace(/[\s()-]/g, "");
-
-  if (/^0[1-9]\d{8,9}$/.test(phone)) {
-    return `254${phone.slice(1)}`;
-  }
-  if (/^\+?[1-9]\d{7,14}$/.test(phone)) {
-    return phone.replace(/^\+/, "");
-  }
-  return "";
-}
-
 function UserAccounts() {
   const [accounts, setAccounts] = useState([]);
+  const [farmers, setFarmers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
@@ -211,6 +205,7 @@ function UserAccounts() {
     username: "",
     password: "",
     role: "trainer",
+    farmer_id: "",
   });
 
   const loadAccounts = useCallback(async () => {
@@ -218,17 +213,25 @@ function UserAccounts() {
     setError("");
 
     try {
-      const response = await fetch(`${API}/user-accounts`, {
-        credentials: "include",
-      });
-      const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(result?.message || "Unable to load user accounts.");
+      const [accountsResponse, farmersResponse] = await Promise.all([
+        fetch(`${API}/user-accounts`, { credentials: "include" }),
+        fetch(`${API}/farmers`, { credentials: "include" }),
+      ]);
+      const [accountResult, farmerResult] = await Promise.all([
+        accountsResponse.json().catch(() => null),
+        farmersResponse.json().catch(() => null),
+      ]);
+      if (!accountsResponse.ok) {
+        throw new Error(accountResult?.message || "Unable to load user accounts.");
       }
-      if (!Array.isArray(result)) {
-        throw new Error("User account service returned an invalid response.");
+      if (!farmersResponse.ok) {
+        throw new Error(farmerResult?.message || "Unable to load farmers.");
       }
-      setAccounts(result);
+      if (!Array.isArray(accountResult) || !Array.isArray(farmerResult)) {
+        throw new Error("Account service returned an invalid response.");
+      }
+      setAccounts(accountResult);
+      setFarmers(farmerResult);
     } catch (requestError) {
       setError(requestError.message || "Unable to load user accounts.");
     } finally {
@@ -247,11 +250,24 @@ function UserAccounts() {
     setNotice("");
 
     try {
-      const response = await fetch(`${API}/user-accounts`, {
+      const isFarmer = credentials.role === "farmer";
+      const response = await fetch(`${API}${isFarmer ? "/farmer-accounts" : "/user-accounts"}`, {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(credentials),
+        body: JSON.stringify(
+          isFarmer
+            ? {
+                username: credentials.username,
+                password: credentials.password,
+                farmer_id: Number(credentials.farmer_id),
+              }
+            : {
+                username: credentials.username,
+                password: credentials.password,
+                role: credentials.role,
+              }
+        ),
       });
       const result = await response.json().catch(() => null);
       if (!response.ok) {
@@ -260,8 +276,10 @@ function UserAccounts() {
       if (typeof result?.account?.username !== "string") {
         throw new Error("User account service returned an invalid response.");
       }
-      setCredentials({ username: "", password: "", role: "trainer" });
-      setNotice(`${result.account.role === "partner" ? "Agrovet partner" : "Trainer"} account "${result.account.username}" created.`);
+      setCredentials({ username: "", password: "", role: "trainer", farmer_id: "" });
+      setNotice(
+        `${result.account.role === "farmer" ? "Farmer" : result.account.role === "partner" ? "Agrovet partner" : "Trainer"} account "${result.account.username}" created.`
+      );
       await loadAccounts();
     } catch (requestError) {
       setError(requestError.message || "Unable to create the account.");
@@ -275,7 +293,7 @@ function UserAccounts() {
       <div className="section-heading">
         <div>
           <h2>User Accounts</h2>
-          <p>Create trainer and Agrovet partner sign-ins. These accounts cannot access admin tools.</p>
+          <p>Create trainer, Agrovet partner, and farmer sign-ins.</p>
         </div>
       </div>
 
@@ -295,8 +313,31 @@ function UserAccounts() {
             >
               <option value="trainer">Trainer</option>
               <option value="partner">Agrovet partner</option>
+              <option value="farmer">Farmer</option>
             </select>
           </label>
+          {credentials.role === "farmer" && (
+            <label>
+              Linked farmer
+              <select
+                required
+                value={credentials.farmer_id}
+                onChange={(event) =>
+                  setCredentials((previous) => ({
+                    ...previous,
+                    farmer_id: event.target.value,
+                  }))
+                }
+              >
+                <option value="">Select a farmer</option>
+                {farmers.map((farmer) => (
+                  <option key={farmer.farmers_id} value={farmer.farmers_id}>
+                    {farmer.full_name || `Farmer #${farmer.farmers_id}`} (#{farmer.farmers_id})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <label>
             Username
             <input
@@ -372,38 +413,25 @@ function UserAccounts() {
 
 function MeetingNotices({ events, farmers }) {
   const [notices, setNotices] = useState([]);
-  const [smsConfigured, setSmsConfigured] = useState(false);
-  const [smsSetupMessage, setSmsSetupMessage] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [sendingId, setSendingId] = useState(null);
+  const [publishingId, setPublishingId] = useState(null);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
+  const [message, setMessage] = useState("");
   const [location, setLocation] = useState("");
   const [draft, setDraft] = useState({ event_id: "", message: "", farmer_ids: [] });
 
   const loadNotices = useCallback(async () => {
     setLoading(true);
     setError("");
-
     try {
-      const response = await fetch(`${API}/meeting-notices`, {
-        credentials: "include",
-      });
+      const response = await fetch(`${API}/meeting-notices`, { credentials: "include" });
       const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(result?.message || "Unable to load meeting notices.");
-      }
-      if (
-        !Array.isArray(result?.notices) ||
-        typeof result.smsConfigured !== "boolean" ||
-        typeof result.smsSetupMessage !== "string"
-      ) {
+      if (!response.ok) throw new Error(result?.message || "Unable to load meeting notices.");
+      if (!Array.isArray(result?.notices) || result.notificationsEnabled !== true) {
         throw new Error("Meeting notice service returned an invalid response.");
       }
       setNotices(result.notices);
-      setSmsConfigured(result.smsConfigured);
-      setSmsSetupMessage(result.smsSetupMessage);
     } catch (requestError) {
       setError(requestError.message || "Unable to load meeting notices.");
     } finally {
@@ -411,19 +439,10 @@ function MeetingNotices({ events, farmers }) {
     }
   }, []);
 
-  useEffect(() => {
-    Promise.resolve().then(loadNotices);
-  }, [loadNotices]);
+  useEffect(() => { Promise.resolve().then(loadNotices); }, [loadNotices]);
 
-  const locations = [...new Set(
-    farmers.map((farmer) => farmer.farmers_lacation).filter(Boolean)
-  )].sort();
-  const filteredFarmers = farmers.filter((farmer) =>
-    (!location || farmer.farmers_lacation === location)
-  );
-  const eligibleFarmers = filteredFarmers.filter((farmer) => {
-    return Boolean(getWhatsAppNumber(farmer.farmers_contact));
-  });
+  const locations = [...new Set(farmers.map((farmer) => farmer.farmers_lacation).filter(Boolean))].sort();
+  const filteredFarmers = farmers.filter((farmer) => !location || farmer.farmers_lacation === location);
   const selectedIds = new Set(draft.farmer_ids);
 
   function toggleFarmer(farmerId) {
@@ -435,70 +454,11 @@ function MeetingNotices({ events, farmers }) {
     });
   }
 
-  function toggleAllEligible() {
-    setDraft((previous) => {
-      const eligibleIds = eligibleFarmers.map((farmer) => farmer.farmers_id);
-      const allSelected = eligibleIds.every((id) => previous.farmer_ids.includes(id));
-      const remaining = previous.farmer_ids.filter((id) => !eligibleIds.includes(id));
-      const next = allSelected ? remaining : [...remaining, ...eligibleIds].slice(0, 50);
-      return { ...previous, farmer_ids: next };
-    });
-  }
-
-  function openWhatsApp(farmer) {
-    const event = events.find((item) => String(item.event_id) === String(draft.event_id));
-    const phone = getWhatsAppNumber(farmer.farmers_contact);
-    if (!event || !phone || !draft.message.trim()) return;
-
-    const message = `Hello ${farmer.full_name || "Farmer"}, ${draft.message.trim()} Training: ${event.event_name}. Date: ${displayValue(event.event_date)}. Location: ${event.event_location || "To be confirmed"}.`;
-    const url = `https://wa.me/${phone}?text=${encodeURIComponent(message)}`;
-    window.open(url, "_blank", "noopener,noreferrer");
-  }
-
-  async function saveDraft(event) {
+  async function publishNotice(event) {
     event.preventDefault();
     setSaving(true);
     setError("");
-    setNotice("");
-
-    try {
-      const response = await fetch(`${API}/meeting-notices`, {
-        method: "POST",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(draft),
-      });
-      const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(result?.message || "Unable to save the meeting notice.");
-      }
-      setDraft({ event_id: "", message: "", farmer_ids: [] });
-      setNotice("Meeting notice saved as a draft. Review it before sending.");
-      await loadNotices();
-    } catch (requestError) {
-      setError(requestError.message || "Unable to save the meeting notice.");
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  async function saveAndSend(event) {
-    event.preventDefault();
-    if (!smsConfigured) return;
-
-    const recipientCount = draft.farmer_ids.length;
-    if (
-      !window.confirm(
-        `Send this SMS notice to ${recipientCount} selected farmer(s)? Your provider may charge for each message. Only message farmers who agreed to receive SMS notices.`
-      )
-    ) {
-      return;
-    }
-
-    setSaving(true);
-    setError("");
-    setNotice("");
-
+    setMessage("");
     try {
       const createResponse = await fetch(`${API}/meeting-notices`, {
         method: "POST",
@@ -510,292 +470,168 @@ function MeetingNotices({ events, farmers }) {
       if (!createResponse.ok || !Number.isInteger(created?.notice_id)) {
         throw new Error(created?.message || "Unable to save the meeting notice.");
       }
-
-      setSendingId(created.notice_id);
-      const sendResponse = await fetch(`${API}/meeting-notices/${created.notice_id}/send`, {
+      setPublishingId(created.notice_id);
+      const publishResponse = await fetch(`${API}/meeting-notices/${created.notice_id}/send`, {
         method: "POST",
         credentials: "include",
       });
-      const result = await sendResponse.json().catch(() => null);
-      if (!sendResponse.ok) {
-        await loadNotices();
-        throw new Error(
-          `${result?.message || "SMS submission failed."} The notice was saved as a draft and is available in Notice history.`
-        );
-      }
-
+      const published = await publishResponse.json().catch(() => null);
+      if (!publishResponse.ok) throw new Error(published?.message || "Unable to publish the meeting notice.");
       setDraft({ event_id: "", message: "", farmer_ids: [] });
-      setNotice(
-        `${result.sent_count} SMS accepted by the provider; ${result.failed_count} failed. Acceptance does not confirm delivery to a phone.`
-      );
+      setMessage(`Meeting notification published to ${published.recipient_count} farmer(s).`);
       await loadNotices();
     } catch (requestError) {
-      setError(requestError.message || "Unable to send the meeting notice.");
+      setError(requestError.message || "Unable to publish the meeting notice.");
     } finally {
       setSaving(false);
-      setSendingId(null);
+      setPublishingId(null);
     }
   }
 
-  async function sendNotice(item) {
-    const pendingCount = Number(item.recipient_count) - Number(item.sent_count);
-    if (
-      !window.confirm(
-        `Submit SMS notices for up to ${pendingCount} farmer(s)? Your provider may charge for each message. Only message farmers who agreed to receive SMS notices.`
-      )
-    ) {
-      return;
-    }
-
-    setSendingId(item.notice_id);
+  async function publishDraft(item) {
+    setPublishingId(item.notice_id);
     setError("");
-    setNotice("");
+    setMessage("");
     try {
       const response = await fetch(`${API}/meeting-notices/${item.notice_id}/send`, {
         method: "POST",
         credentials: "include",
       });
       const result = await response.json().catch(() => null);
-      if (!response.ok) {
-        throw new Error(result?.message || "Unable to submit meeting notice.");
-      }
-      setNotice(
-        `${result.sent_count} SMS accepted by the provider; ${result.failed_count} failed. Acceptance does not confirm delivery to a phone.`
-      );
+      if (!response.ok) throw new Error(result?.message || "Unable to publish the meeting notice.");
+      setMessage(`Meeting notification published to ${result.recipient_count} farmer(s).`);
       await loadNotices();
     } catch (requestError) {
-      setError(requestError.message || "Unable to submit meeting notice.");
+      setError(requestError.message || "Unable to publish the meeting notice.");
     } finally {
-      setSendingId(null);
+      setPublishingId(null);
     }
   }
 
   return (
     <section className="records-panel meeting-notices">
-      <div className="section-heading">
-        <div>
-          <h2>Meeting Notices</h2>
-          <p>Prepare an SMS invitation or open a personalized WhatsApp message for registered farmers.</p>
-        </div>
-      </div>
-
-      {!smsConfigured && (
-        <div className="alert" role="status">
-          {smsSetupMessage} You can save drafts now, but SMS sending will stay disabled until this is fixed.
-        </div>
-      )}
+      <div className="section-heading"><div><h2>Meeting Notices</h2><p>Publish training meeting invitations to farmers through their in-app inbox.</p></div></div>
       {error && <div className="alert error-alert" role="alert">{error}</div>}
-      {notice && <div className="alert" role="status">{notice}</div>}
-
-      <form className="notice-form" onSubmit={saveDraft}>
-        <h3>Prepare a meeting invitation</h3>
-        <label>
-          Training event
-          <select
-            required
-            value={draft.event_id}
-            onChange={(event) => setDraft((previous) => ({
-              ...previous,
-              event_id: event.target.value,
-            }))}
-          >
+      {message && <div className="alert" role="status">{message}</div>}
+      <form className="notice-form" onSubmit={publishNotice}>
+        <h3>Create an in-app meeting notification</h3>
+        <label>Training event
+          <select required value={draft.event_id} onChange={(event) => setDraft((previous) => ({ ...previous, event_id: event.target.value }))}>
             <option value="">Select a training event</option>
-            {events.map((event) => (
-              <option key={event.event_id} value={event.event_id}>
-                {event.event_name} — {displayValue(event.event_date)} ({event.event_location || "Location to be confirmed"})
-              </option>
-            ))}
+            {events.map((event) => <option key={event.event_id} value={event.event_id}>{event.event_name} - {displayValue(event.event_date)} ({event.event_location || "Location to be confirmed"})</option>)}
           </select>
         </label>
-
-        <label>
-          Message to farmers
-          <textarea
-            required
-            maxLength={500}
-            rows={4}
-            placeholder="Write a short invitation or meeting reminder."
-            value={draft.message}
-            onChange={(event) => setDraft((previous) => ({
-              ...previous,
-              message: event.target.value,
-            }))}
-          />
-          <span className="notice-hint">
-            Event name, date, and location will be added automatically. {draft.message.length}/500 characters.
-          </span>
+        <label>Message to farmers
+          <textarea required maxLength={500} rows={4} value={draft.message} onChange={(event) => setDraft((previous) => ({ ...previous, message: event.target.value }))} />
+          <span className="notice-hint">Event name, date, and location are added automatically.</span>
         </label>
-
         <div className="recipient-picker">
-          <div className="recipient-picker-heading">
-            <div>
-              <strong>Choose farmer recipients</strong>
-              <span>{draft.farmer_ids.length} selected (maximum 50 per notice)</span>
-            </div>
-            <select
-              aria-label="Filter farmers by location"
-              value={location}
-              onChange={(event) => setLocation(event.target.value)}
-            >
-              <option value="">All locations</option>
-              {locations.map((item) => <option key={item} value={item}>{item}</option>)}
-            </select>
+          <div className="recipient-picker-heading"><div><strong>Choose farmer recipients</strong><span>{draft.farmer_ids.length} selected (maximum 50)</span></div>
+            <select aria-label="Filter farmers by location" value={location} onChange={(event) => setLocation(event.target.value)}><option value="">All locations</option>{locations.map((item) => <option key={item} value={item}>{item}</option>)}</select>
           </div>
           <div className="recipient-actions">
-            <button
-              className="text-button"
-              type="button"
-              onClick={toggleAllEligible}
-              disabled={eligibleFarmers.length === 0}
-            >
-              Select eligible in this list
-            </button>
-            <button
-              className="text-button"
-              type="button"
-              onClick={() => setDraft((previous) => ({ ...previous, farmer_ids: [] }))}
-              disabled={draft.farmer_ids.length === 0}
-            >
-              Clear selection
-            </button>
+            <button className="text-button" type="button" onClick={() => setDraft((previous) => ({ ...previous, farmer_ids: filteredFarmers.map((farmer) => farmer.farmers_id).slice(0, 50) }))}>Select all in this list</button>
+            <button className="text-button" type="button" onClick={() => setDraft((previous) => ({ ...previous, farmer_ids: [] }))}>Clear selection</button>
           </div>
           <div className="recipient-list">
-            {filteredFarmers.length === 0 ? (
-              <p className="empty-state">No farmers are registered for this location.</p>
-            ) : filteredFarmers.map((farmer) => {
-              const eligible = Boolean(getWhatsAppNumber(farmer.farmers_contact));
-              return (
-                <div key={farmer.farmers_id} className="recipient-option-row">
-                  <label className="recipient-option">
-                    <input
-                      type="checkbox"
-                      checked={selectedIds.has(farmer.farmers_id)}
-                      disabled={!eligible || (
-                        !selectedIds.has(farmer.farmers_id) && draft.farmer_ids.length >= 50
-                      )}
-                      onChange={() => toggleFarmer(farmer.farmers_id)}
-                    />
-                    <span>{farmer.full_name || `Farmer #${farmer.farmers_id}`}</span>
-                    <small>{eligible ? farmer.farmers_lacation || "Location not listed" : "Valid phone number required"}</small>
-                  </label>
-                  <button
-                    className="secondary-button recipient-whatsapp"
-                    type="button"
-                    disabled={
-                      !eligible || !selectedIds.has(farmer.farmers_id) ||
-                      !draft.event_id || !draft.message.trim()
-                    }
-                    onClick={() => openWhatsApp(farmer)}
-                    aria-label={`Open WhatsApp message for ${farmer.full_name || "farmer"}`}
-                  >
-                    WhatsApp
-                  </button>
-                </div>
-              );
-            })}
+            {filteredFarmers.map((farmer) => (
+              <label key={farmer.farmers_id} className="recipient-option">
+                <input type="checkbox" checked={selectedIds.has(farmer.farmers_id)} disabled={!selectedIds.has(farmer.farmers_id) && draft.farmer_ids.length >= 50} onChange={() => toggleFarmer(farmer.farmers_id)} />
+                <span>{farmer.full_name || `Farmer #${farmer.farmers_id}`}</span><small>{farmer.farmers_lacation || "Location not listed"}</small>
+              </label>
+            ))}
           </div>
-          <p className="notice-hint">
-            Select a farmer and choose WhatsApp to open a prefilled chat; review it and press Send in WhatsApp. Nothing is sent automatically or tracked in notice history. Contact farmers only with their consent.
-          </p>
         </div>
-
-        <button
-          className="primary-button"
-          type="submit"
-          disabled={saving || !draft.event_id || draft.farmer_ids.length === 0 || !draft.message.trim()}
-        >
-          {saving ? "Saving draft..." : "Save notice draft"}
-        </button>
-        <button
-          className="primary-button"
-          type="button"
-          disabled={
-            !smsConfigured || saving || sendingId !== null ||
-            !draft.event_id || draft.farmer_ids.length === 0 || !draft.message.trim()
-          }
-          onClick={saveAndSend}
-          title={!smsConfigured ? smsSetupMessage : undefined}
-        >
-          {sendingId !== null ? "Submitting SMS..." : "Save & send SMS"}
-        </button>
-        {!smsConfigured && (
-          <span className="notice-hint">
-            Add the Africa's Talking API key and username on the server to enable SMS sending. You can save the notice as a draft meanwhile.
-          </span>
-        )}
+        <button className="primary-button" type="submit" disabled={saving || !draft.event_id || draft.farmer_ids.length === 0 || !draft.message.trim()}>{saving ? "Publishing..." : "Publish in-app notice"}</button>
       </form>
-
       <div className="notice-history">
-        <div className="section-heading">
-          <div>
-            <h3>Notice history</h3>
-            <p>Review drafts and SMS submission results.</p>
-          </div>
-          <button className="secondary-button" type="button" onClick={loadNotices} disabled={loading}>
-            Refresh
-          </button>
-        </div>
-        {loading ? (
-          <p className="empty-state">Loading notices...</p>
-        ) : notices.length === 0 ? (
-          <p className="empty-state">No meeting notices have been prepared.</p>
-        ) : (
-          <div className="table-wrapper">
-            <table>
-              <thead>
-                <tr>
-                  <th>Meeting</th>
-                  <th>SMS preview</th>
-                  <th>Recipients</th>
-                  <th>Status</th>
-                  <th>Prepared by</th>
-                  <th>Action</th>
-                </tr>
-              </thead>
-              <tbody>
-                {notices.map((item) => {
-                  const canSend = smsConfigured &&
-                    ["draft", "partial", "failed"].includes(item.status) &&
-                    Number(item.sent_count) < Number(item.recipient_count);
-                  return (
-                    <tr key={item.notice_id}>
-                      <td>
-                        <strong>{item.event_name}</strong>
-                        <span className="notice-event-details">
-                          {displayValue(item.event_date)} · {item.event_location || "Location to be confirmed"}
-                        </span>
-                      </td>
-                      <td>
-                        <details className="sms-preview">
-                          <summary>Review message</summary>
-                          <p>
-                            Hello Farmer, {item.message} Training: {item.event_name}. Date: {displayValue(item.event_date)}. Location: {item.event_location || "To be confirmed"}.
-                          </p>
-                        </details>
-                      </td>
-                      <td>{item.sent_count}/{item.recipient_count} accepted</td>
-                      <td><span className={`notice-status status-${item.status}`}>{item.status}</span></td>
-                      <td>{item.created_by}</td>
-                      <td>
-                        {canSend ? (
-                          <button
-                            className="secondary-button"
-                            type="button"
-                            disabled={sendingId === item.notice_id}
-                            onClick={() => sendNotice(item)}
-                          >
-                            {sendingId === item.notice_id ? "Submitting..." : "Review & send"}
-                          </button>
-                        ) : item.status === "sent" ? "Submitted" : "Draft"}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+        <div className="section-heading"><div><h3>Notice history</h3><p>Review and publish meeting notifications.</p></div><button className="secondary-button" type="button" onClick={loadNotices} disabled={loading}>Refresh</button></div>
+        {loading ? <p className="empty-state">Loading notices...</p> : notices.length === 0 ? <p className="empty-state">No meeting notices have been prepared.</p> : (
+          <div className="table-wrapper"><table><thead><tr><th>Meeting</th><th>Message preview</th><th>Recipients</th><th>Status</th><th>Prepared by</th><th>Action</th></tr></thead><tbody>
+            {notices.map((item) => (
+              <tr key={item.notice_id}><td><strong>{item.event_name}</strong><span className="notice-event-details">{displayValue(item.event_date)} - {item.event_location || "Location to be confirmed"}</span></td><td>{item.message}</td><td>{item.recipient_count}</td><td><span className={`notice-status status-${item.status}`}>{item.status}</span></td><td>{item.created_by}</td><td>{["draft", "partial", "failed"].includes(item.status) ? <button className="secondary-button" type="button" disabled={publishingId === item.notice_id} onClick={() => publishDraft(item)}>{publishingId === item.notice_id ? "Publishing..." : "Publish"}</button> : "Published"}</td></tr>
+            ))}
+          </tbody></table></div>
         )}
       </div>
+    </section>
+  );
+}
+
+function FarmerNotifications() {
+  const [notifications, setNotifications] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const loadNotifications = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const response = await fetch(`${API}/farmer/notifications`, { credentials: "include" });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(result?.message || "Unable to load notifications.");
+      if (!Array.isArray(result)) throw new Error("Notification service returned an invalid response.");
+      setNotifications(result);
+    } catch (requestError) {
+      setError(requestError.message || "Unable to load notifications.");
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    Promise.resolve().then(loadNotifications);
+  }, [loadNotifications]);
+
+  async function markAsRead(notificationId) {
+    try {
+      const response = await fetch(`${API}/farmer/notifications/${notificationId}/read`, {
+        method: "PATCH",
+        credentials: "include",
+      });
+      const result = await response.json().catch(() => null);
+      if (!response.ok) throw new Error(result?.message || "Unable to mark the notification as read.");
+      setNotifications((previous) =>
+        previous.map((item) =>
+          item.notification_id === notificationId
+            ? { ...item, is_read: 1, read_at: new Date().toISOString() }
+            : item
+        )
+      );
+    } catch (requestError) {
+      setError(requestError.message || "Unable to update the notification.");
+    }
+  }
+
+  return (
+    <section className="records-panel">
+      <div className="section-heading">
+        <div><h2>Notifications</h2><p>Meeting notices and updates sent to your farmer account.</p></div>
+        <button className="secondary-button" type="button" onClick={loadNotifications} disabled={loading}>Refresh</button>
+      </div>
+      {error && <div className="alert error-alert" role="alert">{error}</div>}
+      {loading ? (
+        <p className="empty-state">Loading notifications...</p>
+      ) : notifications.length === 0 ? (
+        <p className="empty-state">You have no notifications.</p>
+      ) : (
+        <div className="notification-list">
+          {notifications.map((item) => (
+            <article className={`notification-card ${Number(item.is_read) === 0 ? "unread" : ""}`} key={item.notification_id}>
+              <div className="notification-card-heading">
+                <h3>{item.title}</h3>
+                <span>{displayValue(item.created_at)}</span>
+              </div>
+              <p>{item.message}</p>
+              {Number(item.is_read) === 0 ? (
+                <button className="secondary-button" type="button" onClick={() => markAsRead(item.notification_id)}>Mark as read</button>
+              ) : (
+                <span className="status-label">Read</span>
+              )}
+            </article>
+          ))}
+        </div>
+      )}
     </section>
   );
 }
@@ -963,7 +799,7 @@ function App() {
       setUser(result.user);
       setCredentials({ username: "", password: "" });
       setSelectedLoginRole(null);
-      setActive("Dashboard");
+      setActive(result.user.role === "farmer" ? "Notifications" : "Dashboard");
     } catch (error) {
       setLoginError(error.message || "Unable to sign in.");
     } finally {
@@ -1123,6 +959,7 @@ function App() {
       "Training Topics",
     ],
     partner: ["Training Events", "Product Adoption"],
+    farmer: ["Notifications"],
   };
   const visibleSections = sections.filter((section) =>
     roleSections[user?.role]?.includes(section.name)
@@ -1138,6 +975,7 @@ function App() {
     admin: "Central operations",
     trainer: "Field veterinarian / trainer",
     partner: "Agrovet partner",
+    farmer: "Registered farmer",
   }[user?.role];
 
   if (authChecking) {
@@ -1174,7 +1012,7 @@ function App() {
                     }}
                   >
                     <span className={`login-role-badge role-${role}`}>
-                      {role === "admin" ? "A" : role === "trainer" ? "T" : "P"}
+                      {role === "admin" ? "A" : role === "trainer" ? "T" : role === "farmer" ? "F" : "P"}
                     </span>
                     <span className="login-role-copy">
                       <strong>{title}</strong>
@@ -1303,6 +1141,8 @@ function App() {
             events={records["Training Events"] || []}
             farmers={records.Farmers || []}
           />
+        ) : active === "Notifications" ? (
+          <FarmerNotifications />
         ) : active === "Dashboard" ? (
           <section className="dashboard">
             <div className="welcome-panel">
